@@ -1,13 +1,10 @@
+use bevy::ecs::{component::Component, error::panic, resource::Resource};
 use std::{
+    collections::{hash_map, HashMap},
     fmt::Display,
+    hash::Hash,
     ops::{Add, Deref, DerefMut, Index, IndexMut},
-    panic::panic_any,
     u8,
-};
-
-use bevy::{
-    ecs::{component::Component, resource::Resource},
-    state::state::last_transition,
 };
 
 macro_rules! sq {
@@ -173,6 +170,21 @@ pub enum EnPassantDirection {
 pub enum CastleType {
     Long,
     Short,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GameState {
+    Ongoing,
+    Draw(DrawReason),
+    CheckMate { winner: Colour },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DrawReason {
+    Stalemate,
+    ThreeFoldRepetition,
+    FiftyMoveRule,
+    InsufficientMaterial,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -358,7 +370,7 @@ impl From<BoardPos> for usize {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Resource)]
+#[derive(Debug, Clone, PartialEq, Eq, Resource)]
 pub struct Board {
     squares: [Square; 64],
     pub turn: ToMove,
@@ -367,6 +379,15 @@ pub struct Board {
     last_move: Option<LegalMove>,
     king_pos: KingPositions,
     piece_bitboards: PieceBitBoards,
+    past_position_hash_map: HashMap<PastPosition, usize>,
+    fifty_move_rule_counter: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PastPosition {
+    bitboards: PieceBitBoards,
+    castle_right: CastleRights,
+    last_move: Option<LegalMove>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -385,7 +406,7 @@ impl Default for PieceBitBoards {
 }
 
 impl PieceBitBoards {
-    fn get(&self, colour: Colour, idx: u64) -> bool {
+    fn get(&self, colour: Colour, idx: u8) -> bool {
         match colour {
             Colour::Black => (self.black >> idx) & 1 == 1,
             Colour::White => (self.white >> idx) & 1 == 1,
@@ -403,6 +424,11 @@ impl PieceBitBoards {
         } else {
             *target &= !mask;
         }
+    }
+
+    fn move_bit(&mut self, colour: Colour, from: BoardPos, to: BoardPos) {
+        self.set(colour, from.0, false);
+        self.set(colour, to.0, true);
     }
 }
 
@@ -618,6 +644,46 @@ impl Board {
         self.king_pos.get(self.turn.0)
     }
 
+    pub fn get_piece_positions(&self, colour: Colour) -> Vec<BoardPos> {
+        let mut vec = Vec::new();
+        for pos in 0..64u8 {
+            if self.piece_bitboards.get(colour, pos) {
+                vec.push(BoardPos(pos));
+            }
+        }
+        vec
+    }
+
+    fn is_checkmate(&self, colour: Colour) -> bool {
+        if !self.in_check() {
+            return false;
+        }
+        for pos in self.get_piece_positions(colour) {
+            if !self.legal_movable_squares(pos).is_empty() {
+                eprintln!(
+                    "Not checkmate, found movable squares for pos: {:?}. squares: {:?}",
+                    pos,
+                    self.legal_movable_squares(pos)
+                );
+                return false;
+            } else {
+            }
+        }
+        true
+    }
+
+    fn is_stalemate(&self, colour: Colour) -> bool {
+        if self.in_check() {
+            return false;
+        }
+        for pos in self.get_piece_positions(colour) {
+            if !self.legal_movable_squares(pos).is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn create_standard() -> Self {
         use Colour::*;
         use PieceKind::*;
@@ -654,6 +720,8 @@ impl Board {
             last_move: None,
             king_pos: KingPositions::default(),
             piece_bitboards: PieceBitBoards::default(),
+            fifty_move_rule_counter: 0,
+            past_position_hash_map: HashMap::new(),
         }
     }
 
@@ -753,7 +821,7 @@ impl Board {
         }
     }
 
-    pub fn make_legal_move(mut self, mv: LegalMove) -> Self {
+    pub fn make_legal_move(mut self, mv: LegalMove) -> (Self, GameState) {
         eprintln!("attempting to make legal move, board::make_legal_move, move: {mv:?}, colour moving:{:?}", self.get_turn());
         let from = mv.0.from;
         let to = mv.0.to;
@@ -761,6 +829,13 @@ impl Board {
         if let Square(Some(piece)) = self[from] {
             use Colour::*;
             use PieceKind::*;
+            if self[to].get_piece().is_none() {
+                // Reversible move
+                self.fifty_move_rule_counter += 1;
+            } else {
+                // Non reversible move, reset 50 move counter
+                self.fifty_move_rule_counter = 0;
+            }
             match piece {
                 Piece {
                     kind: King,
@@ -771,11 +846,15 @@ impl Board {
                         // Move rook
                         self[BoardPos::F1] = sq!(Rook, White);
                         self[BoardPos::H1] = sq!();
+                        self.piece_bitboards
+                            .move_bit(self.get_turn(), BoardPos::H1, BoardPos::F1);
                     } else if to.0 == 2 && from.0 == 4 {
                         // long castle white
                         // Move rook
                         self[BoardPos::D1] = sq!(Rook, White);
                         self[BoardPos::A1] = sq!();
+                        self.piece_bitboards
+                            .move_bit(self.get_turn(), BoardPos::A1, BoardPos::D1);
                     }
                     self.king_pos.set(to, self.get_turn());
                     self.castle_rights.set(self.get_turn(), false);
@@ -789,11 +868,15 @@ impl Board {
                         // Move rook
                         self[BoardPos::F8] = sq!(Rook, Black);
                         self[BoardPos::H8] = sq!();
+                        self.piece_bitboards
+                            .move_bit(self.get_turn(), BoardPos::H8, BoardPos::F8);
                     } else if to == BoardPos::C8 && from == BoardPos::E8 {
                         // long castle black
                         // Move rook
                         self[BoardPos::D8] = sq!(Rook, Black);
                         self[BoardPos::A8] = sq!();
+                        self.piece_bitboards
+                            .move_bit(self.get_turn(), BoardPos::A8, BoardPos::D8);
                     }
                     self.king_pos.set(to, self.get_turn());
                     self.castle_rights.set(self.get_turn(), false);
@@ -809,6 +892,11 @@ impl Board {
                             White => to.0 - 8,
                         };
                         self[BoardPos(captured_pawn_pos)] = sq!();
+                        self.piece_bitboards
+                            .set(self.get_turn(), captured_pawn_pos, false);
+                        // Reset fifty move rule counter as en passant captures
+                        // but target square is empty
+                        self.fifty_move_rule_counter = 0;
                     } else if (to.get_row(), colour) == (7, White)
                         || (to.get_row(), colour) == (0, Black)
                     {
@@ -825,11 +913,13 @@ impl Board {
             if !skip {
                 self[to] = Square(Some(piece));
                 self[from] = sq!();
+                self.piece_bitboards.move_bit(self.get_turn(), from, to);
             }
         } else {
             panic!("Legal move on non existant square");
         }
         // TODO update castle rights
+        let mut game_state: GameState = GameState::Ongoing;
         eprintln!("board::make_legal_move updating in check");
         eprintln!(
             "king positions: {:?}; other colour: {:?}",
@@ -842,7 +932,30 @@ impl Board {
         eprintln!("In check calculated to be: {:?}", self.in_check);
         self.next_turn();
         self.last_move = Some(mv);
-        self
+        // Check for 50 move rule draw
+        if self.fifty_move_rule_counter >= 50 {
+            game_state = GameState::Draw(DrawReason::FiftyMoveRule);
+        }
+        let new_position = PastPosition {
+            bitboards: self.piece_bitboards,
+            castle_right: self.castle_rights,
+            last_move: self.last_move,
+        };
+        self.past_position_hash_map
+            .entry(new_position)
+            .and_modify(|counter| {
+                *counter += 1;
+                if *counter >= 3 {
+                    game_state = GameState::Draw(DrawReason::ThreeFoldRepetition);
+                }
+            })
+            .or_insert(1);
+        if self.is_checkmate(self.get_turn()) {
+            game_state = GameState::CheckMate {
+                winner: self.get_turn().other_colour(),
+            };
+        }
+        (self, game_state)
     }
 
     fn pseudolegal_movable_squares(&self, idx: BoardPos) -> Vec<BoardPos> {
@@ -1128,8 +1241,8 @@ impl Board {
     fn move_leave_in_check(&self, mv: Move) -> bool {
         let colour = self.turn.0;
         eprintln!("move_leave_in_check colour: {colour:?}");
-        let mut board = *self; // make move on test board and see if king under attack
-        board = board.make_legal_move(LegalMove(mv));
+        let mut board = self.clone(); // make move on test board and see if king under attack
+        (board, _) = board.make_legal_move(LegalMove(mv));
         eprintln!("move_leave_in_check has made test move, king positions of self and test board: {:?} {:?}", self.king_pos, board.king_pos);
         let attacking_squares = board.attacking_squares(board.king_pos.get(colour));
         eprintln!(
@@ -1459,5 +1572,16 @@ mod tests {
         let idx1 = BoardPos(0);
         let idx2 = BoardPos(17);
         assert_eq!(BoardDirection::relative_directions(idx1, idx2), None);
+    }
+    #[test]
+    fn test_bit_board_basic() {
+        let mut board = Board::create_standard();
+        (board, _) = board.clone().make_legal_move(LegalMove::new_unchecked(
+            BoardPos(8),
+            BoardPos(16),
+            None,
+        ));
+        assert!(!board.piece_bitboards.get(Colour::White, 8));
+        assert!(board.piece_bitboards.get(Colour::White, 16));
     }
 }

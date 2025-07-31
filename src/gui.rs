@@ -491,7 +491,11 @@ pub fn square_drag_system(
                         &mut commands,
                         asset_server,
                     );
-                    *board = board.make_legal_move(legal_move);
+                    let game_state: GameState;
+                    (*board, game_state) = board.clone().make_legal_move(legal_move);
+                    if game_state != GameState::Ongoing {
+                        todo!("Game over, Result: {game_state:?}");
+                    }
                 } else {
                     // don't make move and snap piece back to original square
                     gui_change_piece_transform(
@@ -663,7 +667,11 @@ pub fn promotion_move_system(
                 &mut commands,
                 asset_server,
             );
-            *board = board.make_legal_move(mv);
+            let game_state: GameState;
+            (*board, game_state) = board.clone().make_legal_move(mv);
+            if game_state != GameState::Ongoing {
+                todo!("Game over, Result: {game_state:?}");
+            }
             promoting_move.set(None);
             // despawn promotion options
             for entity in promotion_query.iter_mut() {
