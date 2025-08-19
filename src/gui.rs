@@ -1,13 +1,18 @@
 use crate::chess_board::*;
+use crate::engine::{Engine, Score};
 use bevy::math::ops::{abs, powf, sqrt};
 use bevy::prelude::*;
+use bevy::tasks::{block_on, futures_lite::future, AsyncComputeTaskPool, Task};
 use bevy::{
     ecs::{component::Component, event::Event},
     math::Vec3,
     window::PrimaryWindow,
 };
+use rand::prelude;
+use std::thread::sleep;
 
 use std::ops::{Deref, DerefMut, Index};
+use std::time::Duration;
 
 pub const BOARD_SCALE: f32 = 0.8;
 const BOARD_SIZE: f32 = 1166.0 * BOARD_SCALE;
@@ -43,6 +48,9 @@ pub fn gui_plugin(app: &mut App) {
         .init_resource::<BoardSqPos>()
         .init_resource::<MovableSquares>()
         .init_resource::<PromotingMove>()
+        .init_resource::<EngineSearchHandle>()
+        //.insert_resource(PlayerColour::random())
+        .insert_resource(PlayerColour(Colour::Black))
         .add_event::<PiecePress>()
         .add_event::<PieceRelease>()
         .add_systems(Startup, (setup_camera, setup_board))
@@ -54,6 +62,8 @@ pub fn gui_plugin(app: &mut App) {
                 square_drag_system,
                 movable_squares_system,
                 promotion_move_system,
+                engine_search_move_system,
+                engine_make_move_system,
             )
                 .chain(),
         );
@@ -89,6 +99,32 @@ impl MovableSquares {
     }
 }
 
+#[derive(Debug, Resource, Clone, Copy)]
+pub struct AgainstEngine(pub bool);
+
+impl AgainstEngine {
+    fn get(&self) -> bool {
+        self.0
+    }
+}
+
+#[derive(Debug, Resource, Clone, Copy)]
+pub struct PlayerColour(Colour);
+
+impl PlayerColour {
+    fn get(&self) -> Colour {
+        self.0
+    }
+    fn random() -> PlayerColour {
+        let white = rand::random();
+        if white {
+            PlayerColour(Colour::White)
+        } else {
+            PlayerColour(Colour::Black)
+        }
+    }
+}
+
 #[derive(Debug, Resource, Default, Clone)]
 pub struct WorldCursorCoords(Vec3);
 
@@ -111,6 +147,22 @@ pub struct DragPiece(Option<BoardPos>);
 impl DragPiece {
     fn new(pos: Option<BoardPos>) -> Self {
         DragPiece(pos)
+    }
+}
+
+#[derive(Debug, Resource, Default)]
+pub struct EngineSearchHandle(Option<Task<Vec<LegalMove>>>);
+
+impl Deref for EngineSearchHandle {
+    type Target = Option<Task<Vec<LegalMove>>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for EngineSearchHandle {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 
@@ -203,9 +255,14 @@ pub fn square_press_system(
     cursor_cords: Res<WorldCursorCoords>,
     board: Res<Board>,
     paused: Res<PromotingMove>,
+    player_colour: Res<PlayerColour>,
+    against_engine: Res<AgainstEngine>,
 ) {
     if paused.deref().get().is_some() {
         // Game paused, waiting for promotion type
+        return;
+    } else if against_engine.get() && player_colour.get() != board.get_turn() {
+        // Engine's turn, ignore player inputs
         return;
     }
     let mut target_idx: Option<BoardPos> = None;
@@ -278,7 +335,7 @@ pub fn gui_make_legal_move(
     commands: &mut Commands,
     asset_server: Res<AssetServer>,
 ) {
-    eprintln!("gui making legal move");
+    eprintln!("gui making legal move {mv:?}");
     // If move is castle
     if let Some(castle_type) = board.move_castle_type(&mv) {
         eprintln!("gui_make_legal_move; castle move detected");
@@ -343,6 +400,7 @@ pub fn gui_make_legal_move(
         eprintln!("despawning entity {entity_to_remove:?}");
         commands.entity(entity_to_remove).despawn();
     } else if board[mv.to()].get_piece().is_some() {
+        eprintln!("capturing piece: {:?}", board[mv.to()].get_piece());
         // Capturing move
         let captured_piece_entity = piece_query
             .iter_mut()
@@ -419,11 +477,17 @@ pub fn square_drag_system(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     mut promotion_type: ResMut<PromotingMove>,
+    against_engine: Res<AgainstEngine>,
+    player_colour: Res<PlayerColour>,
 ) {
     if promotion_type.deref().get().is_some() {
         // Game paused, waiting for promotion type
         return;
+    } else if against_engine.get() && player_colour.get() != board.get_turn() {
+        // Engine's turn, ignore player inputs
+        return;
     }
+
     let mut released = false;
     if let Some(original_pos) = is_drag.get() {
         // If dragging
@@ -496,6 +560,7 @@ pub fn square_drag_system(
                     if game_state != GameState::Ongoing {
                         todo!("Game over, Result: {game_state:?}");
                     }
+                    eprintln!("Gui finished making move for player turn");
                 } else {
                     // don't make move and snap piece back to original square
                     gui_change_piece_transform(
@@ -567,8 +632,14 @@ pub fn movable_squares_system(
     mut release_reader: EventReader<PieceRelease>,
     mut movable_sqs: ResMut<MovableSquares>,
     mut highlight_query: Query<(&mut Transform, &BoardPos), With<HighlightSquare>>,
-    paused: Res<PromotingMove>,
+    against_engine: Res<AgainstEngine>,
+    player_colour: Res<PlayerColour>,
 ) {
+    //if against_engine.get() && player_colour.get() != board.get_turn() {
+    // Engine's turn, ignore player inputs
+    //    return;
+    //}
+
     let mut toggle_highlight_squares = |sqs: &Vec<BoardPos>| {
         //eprintln!("toggling squares: {sqs:?}");
         for (mut transform, idx) in highlight_query.iter_mut() {
@@ -670,6 +741,7 @@ pub fn promotion_move_system(
             let game_state: GameState;
             (*board, game_state) = board.clone().make_legal_move(mv);
             if game_state != GameState::Ongoing {
+                sleep(Duration::from_secs(1));
                 todo!("Game over, Result: {game_state:?}");
             }
             promoting_move.set(None);
@@ -683,4 +755,81 @@ pub fn promotion_move_system(
 
 fn distance_from_pos(pos1: &Vec3, pos2: &Vec3) -> i32 {
     sqrt(powf(pos1.x - pos2.x, 2.0) + powf(pos1.y - pos2.y, 2.0)).trunc() as i32
+}
+
+pub fn engine_search_move_system(
+    board: Res<Board>,
+    against_engine: Res<AgainstEngine>,
+    player_colour: Res<PlayerColour>,
+    mut search_handle: ResMut<EngineSearchHandle>,
+) {
+    if !against_engine.get() || board.get_turn() == player_colour.get() || search_handle.0.is_some()
+    {
+        // If not playing against engine, or not engine turn, or already searching for a move, skip
+        return;
+    }
+    let task_pool = AsyncComputeTaskPool::get();
+    let cloned_board = board.clone();
+    let task = task_pool.spawn(async move {
+        let (_, moves, searched_positions) = Engine::alpha_beta_negamax_search(
+            &cloned_board,
+            4,
+            Score::new(isize::MIN + 1),
+            Score::new(isize::MAX),
+        );
+        eprintln!("Engine finished searching {searched_positions} moves");
+        moves
+    });
+    eprintln!("engine_search_move_system has spawned a task");
+    *search_handle = EngineSearchHandle(Some(task));
+}
+
+pub fn engine_make_move_system(
+    mut board: ResMut<Board>,
+    against_engine: Res<AgainstEngine>,
+    player_colour: Res<PlayerColour>,
+    mut piece_query: Query<
+        (
+            Entity,
+            &mut BoardPos,
+            &mut Transform,
+            &mut Piece,
+            &mut Sprite,
+        ),
+        (With<BoardPos>, Without<HighlightSquare>),
+    >,
+    board_sq_pos: Res<BoardSqPos>,
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut search_handle: ResMut<EngineSearchHandle>,
+) {
+    if !against_engine.get() || board.get_turn() == player_colour.get() || search_handle.0.is_none()
+    {
+        return;
+    }
+    let task = search_handle
+        .as_mut()
+        .as_mut()
+        .expect("Should've returned if none");
+    if let Some(moves) = block_on(future::poll_once(task)) {
+        eprintln!("async search completed");
+        let game_state;
+        let first_move = *moves.first().expect("Should be able to find move");
+        eprintln!("Found move {first_move:?}");
+        gui_make_legal_move(
+            &board,
+            piece_query,
+            first_move,
+            board_sq_pos.deref(),
+            &mut commands,
+            asset_server,
+        );
+        (*board, game_state) = board.clone().make_legal_move(first_move);
+        eprintln!("Engine has made move");
+        if game_state != GameState::Ongoing {
+            todo!("game over: {game_state:?}");
+        }
+        *search_handle = EngineSearchHandle(None);
+        eprintln!("Evaluation score for engine{:?}", -Engine::evaluate(&board))
+    }
 }
