@@ -1,11 +1,13 @@
 use crate::engine::*;
 use bevy::ecs::{component::Component, error::panic, resource::Resource};
+use iter_tools::Itertools;
 use rand::Rng;
 use std::{
     collections::{hash_map, HashMap},
     fmt::Display,
     hash::Hash,
     ops::{Add, Deref, DerefMut, Index, IndexMut},
+    time::Instant,
     u8,
 };
 macro_rules! sq {
@@ -422,12 +424,26 @@ pub struct Board {
     pub turn: ToMove,
     in_check: bool,
     castle_rights: CastleRights,
-    last_move: Option<LegalMove>,
+    en_passant_column: Option<Column>,
     king_pos: KingPositions,
     piece_bitboards: PieceBitBoards,
-    past_position_hash_map: HashMap<PastPosition, usize>,
-    fifty_move_rule_counter: usize,
+    past_position_history: Vec<ZobristHash>,
+    half_move_clock_stack: Vec<usize>,
+    half_move_clock: usize,
     zobrist: Zobrist,
+    captured_piece: Option<Piece>,
+    state_stack: Vec<BoardState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BoardState {
+    castle_rights: CastleRights,
+    en_passant_column: Option<Column>,
+    king_pos: KingPositions,
+    piece_bitboards: PieceBitBoards,
+    in_check: bool,
+    zobrist_hash: ZobristHash,
+    captured_piece: Option<Piece>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -471,8 +487,8 @@ impl Zobrist {
             ],
             zobrist_hash: 0u64,
         };
-        let initial_board = Board::create_standard();
-        for (idx, sq) in initial_board.squares.iter().enumerate() {
+        let initial_squares = Board::get_starting_squares();
+        for (idx, sq) in initial_squares.iter().enumerate() {
             if let Some(piece) = sq.get_piece() {
                 zobrist.zobrist_hash ^= table[idx][Zobrist::piece_to_idx(piece)];
             }
@@ -481,18 +497,6 @@ impl Zobrist {
             zobrist.zobrist_hash ^= rand;
         }
         zobrist
-    }
-
-    fn recompute_hash_from_board(&self, board: Board) -> ZobristHash{
-        let zobrist_hash:u64 = 0;
-
-        for (idx, sq) in board.squares.iter().enumerate() {
-            if let Some(piece) = sq.get_piece() {
-                zobrist_hash ^= self.table[idx][Zobrist::piece_to_idx(piece)];
-            }
-        }
-        for x in [Colour::White, Colour::Black] // Cartesian Product of colours and castle
-        // types
     }
 
     fn piece_to_idx(piece: Piece) -> usize {
@@ -517,6 +521,10 @@ impl Zobrist {
             (Colour::Black, CastleType::Short) => 2,
             (Colour::Black, CastleType::Long) => 3,
         }
+    }
+
+    fn en_passant_column_to_idx(column: u8) -> usize {
+        column as usize
     }
 }
 
@@ -783,6 +791,26 @@ impl BoardPos {
     pub const G8: BoardPos = BoardPos(6 + 56);
     pub const C8: BoardPos = BoardPos(2 + 56);
     pub const D8: BoardPos = BoardPos(3 + 56);
+    const WHITE_EN_PASSANT_IDXS: [BoardPos; 8] = [
+        BoardPos(32),
+        BoardPos(32 + 1),
+        BoardPos(32 + 2),
+        BoardPos(32 + 3),
+        BoardPos(32 + 4),
+        BoardPos(32 + 5),
+        BoardPos(32 + 6),
+        BoardPos(32 + 7),
+    ];
+    const BLACK_EN_PASSANT_IDXS: [BoardPos; 8] = [
+        BoardPos(24),
+        BoardPos(24 + 1),
+        BoardPos(24 + 2),
+        BoardPos(24 + 3),
+        BoardPos(24 + 4),
+        BoardPos(24 + 5),
+        BoardPos(24 + 6),
+        BoardPos(24 + 7),
+    ];
 }
 
 impl Board {
@@ -796,6 +824,7 @@ impl Board {
 
     pub fn next_turn(&mut self) {
         self.turn.0 = self.turn.other_colour();
+        self.zobrist.zobrist_hash ^= self.zobrist.side;
     }
 
     pub fn has_castle_rights(&self, castle_type: CastleType) -> bool {
@@ -834,6 +863,20 @@ impl Board {
             .move_bit(piece_to_move.colour, from, to);
         self[to] = Square(Some(piece_to_move));
         self[from] = sq!();
+    }
+
+    fn update_en_passant(&mut self, mv: LegalMove) {
+        if let Some(column) = self.en_passant_column {
+            // Remove previous en passant zobrist
+            self.zobrist.zobrist_hash ^=
+                self.zobrist.en_passants[Zobrist::en_passant_column_to_idx(column)]
+        }
+
+        if self.move_en_passant_type(&mv).is_some() {
+            self.zobrist.zobrist_hash ^=
+                self.zobrist.en_passants[Zobrist::en_passant_column_to_idx(mv.to.get_column())];
+            self.en_passant_column = Some(mv.to.get_column());
+        }
     }
 
     fn disable_castle_rights(&mut self, colour: Colour, castle_type: CastleType) {
@@ -1023,6 +1066,33 @@ impl Board {
         Score::new(pst[usize::from(pos)])
     }
 
+    pub fn get_starting_squares() -> [Square; 64] {
+        use Colour::*;
+        use PieceKind::*;
+        let backrank = [Rook, Knight, Bishop, Queen, King, Bishop, Knight, Rook];
+        let mut board: [Square; 64] = [Square(None); 64];
+        let mut place = |row: usize, column: usize, piece: PieceKind, colour: Colour| {
+            board[row * 8 + column] = Square(Some(Piece {
+                kind: piece,
+                colour,
+            }))
+        };
+        // Place black backrank
+        for (column, &piece) in backrank.iter().enumerate() {
+            place(0, column, piece, White)
+        }
+        // Place white backrank
+        for (column, &piece) in backrank.iter().enumerate() {
+            place(7, column, piece, Black)
+        }
+        // Place pawns
+        for column in 0..8 {
+            place(1, column, Pawn, White);
+            place(6, column, Pawn, Black);
+        }
+        board
+    }
+
     pub fn create_standard() -> Self {
         use Colour::*;
         use PieceKind::*;
@@ -1047,7 +1117,6 @@ impl Board {
             place(1, column, Pawn, White);
             place(6, column, Pawn, Black);
         }
-        println!("{:?}", board[63]);
         Board {
             squares: board,
             turn: ToMove::new(Colour::White),
@@ -1056,58 +1125,43 @@ impl Board {
                 black: LongShortCastleRights::default(),
                 white: LongShortCastleRights::default(),
             },
-            last_move: None,
+            en_passant_column: None,
             king_pos: KingPositions::default(),
             piece_bitboards: PieceBitBoards::default(),
-            fifty_move_rule_counter: 0,
-            past_position_hash_map: HashMap::new(),
             zobrist: Zobrist::new(),
+            captured_piece: None,
+            past_position_history: Vec::new(),
+            half_move_clock_stack: Vec::new(),
+            state_stack: Vec::new(),
+            half_move_clock: 0,
         }
     }
 
     fn can_en_passant(&self, idx: BoardPos) -> bool {
-        let pawn = self[idx]
-            .get_piece()
-            .expect("should be checking en passant for non empty square");
+        let pawn: Piece = match self[idx].get_piece() {
+            None => return false,
+            Some(piece) => piece,
+        };
         if pawn.kind != PieceKind::Pawn || pawn.colour != self.turn.0 {
-            panic!("should be checking en passant for pawns on the side to move only");
+            return false;
         }
-        if let Some(LegalMove(last_move)) = self.last_move {
-            if self[last_move.to]
-                != Square(Some(Piece {
-                    kind: PieceKind::Pawn,
-                    colour: pawn.colour.other_colour(),
-                }))
+        if idx.get_row() != pawn.colour.get_en_passant_row() {
+            return false;
+        }
+        if let Some(en_passant_column) = self.en_passant_column {
+            if idx.get_column().abs_diff(en_passant_column) != 1 {
+                return false;
+            } else if self[match pawn.colour {
+                Colour::White => BoardPos::try_move_up,
+                Colour::Black => BoardPos::try_move_down,
+            }(&BoardPos::new_from_rc(
+                pawn.colour.get_en_passant_row(),
+                en_passant_column,
+            ))
+            .expect("Should be valid as square behind en passant pawn")]
+            .get_piece()
+            .is_some()
             {
-                return false;
-            } else if idx.get_row() != pawn.colour.get_en_passant_row() {
-                return false;
-            } else if last_move.to.get_row() != pawn.colour.get_en_passant_row()
-                || last_move.from.get_row() != pawn.colour.other_colour().get_starting_pawn_row()
-            {
-                return false;
-            } else if last_move.to.get_column() >= idx.get_column() {
-                if last_move.to.get_column() - idx.get_column() != 1 {
-                    return false;
-                } else if self[idx
-                    .try_move_diag_south_east()
-                    .expect("should be able to move diag south east")]
-                .0
-                .is_some()
-                {
-                    return false;
-                }
-            } else if last_move.to.get_column() < idx.get_column() {
-                if idx.get_column() - last_move.to.get_column() != 1 {
-                    return false;
-                } else if self[idx
-                    .try_move_diag_south_west()
-                    .expect("should be able to move diag south west")]
-                .0
-                .is_some()
-                {
-                    return false;
-                }
             }
         } else {
             return false;
@@ -1161,24 +1215,288 @@ impl Board {
         }
     }
 
-    pub fn make_legal_move(mut self, mv: LegalMove) -> (Self, GameState) {
+    //pub fn make_legal_move(mut self, mv: LegalMove) -> (Self, GameState) {
+    //    //eprintln!(
+    //    //   "making legal move, board::make_legal_move, move: {mv:?}, colour moving:{:?}",
+    //    //  self.get_turn()
+    //    //);
+    //    //eprintln!("Zobrist hash before: {:?}", self.get_zobrist_hash());
+    //    let from = mv.0.from;
+    //    let to = mv.0.to;
+    //    let mut skip = false;
+    //    let start = Instant::now();
+    //    if let Square(Some(piece)) = self[from] {
+    //        use Colour::*;
+    //        use PieceKind::*;
+    //        if self[to].get_piece().is_none() {
+    //            // Reversible move
+    //            self.half_move_clock += 1;
+    //        } else {
+    //            // Non reversible move, reset 50 move counter
+    //            self.half_move_clock = 0;
+    //        }
+    //        match piece {
+    //            Piece {
+    //                kind: King,
+    //                colour: White,
+    //            } => {
+    //                // Check for short castle white
+    //                if to == BoardPos::G1 && from == BoardPos::E1 {
+    //                    // Move rook
+    //                    self.move_piece(BoardPos::H1, BoardPos::F1);
+    //                } else if to.0 == 2 && from.0 == 4 {
+    //                    // long castle white
+    //                    // Move rook
+    //                    self.move_piece(BoardPos::A1, BoardPos::D1);
+    //                }
+    //                self.king_pos.set(to, self.get_turn());
+    //                // King moved, lose both side castle rights
+    //                self.disable_castle_rights(self.get_turn(), CastleType::Long);
+    //                self.disable_castle_rights(self.get_turn(), CastleType::Short);
+    //            }
+    //            Piece {
+    //                kind: King,
+    //                colour: Black,
+    //            } => {
+    //                // Check for short castle black
+    //                if to == BoardPos::G8 && from == BoardPos::E8 {
+    //                    // Move rook
+    //                    self.move_piece(BoardPos::H8, BoardPos::F8);
+    //                } else if to == BoardPos::C8 && from == BoardPos::E8 {
+    //                    // long castle black
+    //                    // Move rook
+    //                    self.move_piece(BoardPos::A8, BoardPos::D8);
+    //                }
+    //                self.king_pos.set(to, self.get_turn());
+    //                // King moved, lose both side castle rights
+    //                self.disable_castle_rights(self.get_turn(), CastleType::Long);
+    //                self.disable_castle_rights(self.get_turn(), CastleType::Short);
+    //            }
+    //            Piece { kind: Pawn, colour } => {
+    //                let from_file = from.get_column();
+    //                let to_file = to.get_column();
+    //                // En passant: diagonal move but target square is empty
+    //                if (to_file != from_file) && self[to].0.is_none() {
+    //                    //eprintln!("Identified en passant move");
+    //                    let captured_pawn_pos = match colour {
+    //                        Black => to.0 + 8,
+    //                        White => to.0 - 8,
+    //                    };
+    //                    self.zobrist.zobrist_hash ^= self.zobrist.table[captured_pawn_pos as usize]
+    //                        [Zobrist::piece_to_idx(
+    //                            self[BoardPos(captured_pawn_pos)]
+    //                                .get_piece()
+    //                                .expect("Should be a pawn since en passant"),
+    //                        )];
+    //                    self[BoardPos(captured_pawn_pos)] = sq!();
+    //                    self.piece_bitboards.set(
+    //                        self.get_turn().other_colour(),
+    //                        captured_pawn_pos,
+    //                        false,
+    //                    );
+    //                    // Reset fifty move rule counter as en passant captures
+    //                    self.half_move_clock = 0;
+    //                } else if (to.get_row(), colour) == (7, White)
+    //                    || (to.get_row(), colour) == (0, Black)
+    //                {
+    //                    let kind =
+    //                        mv.0.promotion_type
+    //                            .expect("No promotion_type given for move");
+
+    //                    let piece_moved =
+    //                        self[from].get_piece().expect("Should exist for legal move");
+    //                    // Xor piece zobrist of starting square
+    //                    self.zobrist.zobrist_hash ^= self.zobrist.table[usize::from(from)]
+    //                        [Zobrist::piece_to_idx(piece_moved)];
+    //                    // Check if capturing, if so remove zobrist of caputured piece
+    //                    if let Some(piece) = self[to].get_piece() {
+    //                        self.zobrist.zobrist_hash ^=
+    //                            self.zobrist.table[usize::from(to)][Zobrist::piece_to_idx(piece)]
+    //                    }
+    //                    // Xor promoted piece zobrist of target square
+    //                    self.zobrist.zobrist_hash ^= self.zobrist.table[usize::from(to)]
+    //                        [Zobrist::piece_to_idx(Piece { kind, colour })];
+
+    //                    self[to] = Square(Some(Piece { kind, colour }));
+    //                    self[from] = sq!();
+    //                    self.piece_bitboards.move_bit(self.get_turn(), from, to);
+    //                    skip = true;
+    //                }
+    //            }
+    //            Piece {
+    //                kind: PieceKind::Rook,
+    //                colour,
+    //            } => {
+    //                // check if moving from a1/8 or h1/8 squares if so remove appropriate castling
+    //                // rights
+    //                let a_rook_move_from_starting_square = match colour {
+    //                    Colour::Black => from == BoardPos::A8,
+    //                    Colour::White => from == BoardPos::A1,
+    //                };
+    //                let h_rook_move_from_starting_square = match colour {
+    //                    Colour::Black => from == BoardPos::H8,
+    //                    Colour::White => from == BoardPos::H1,
+    //                };
+    //                if a_rook_move_from_starting_square {
+    //                    self.disable_castle_rights(colour, CastleType::Long);
+    //                }
+
+    //                if h_rook_move_from_starting_square {
+    //                    self.disable_castle_rights(colour, CastleType::Short);
+    //                }
+    //            }
+    //            _ => {}
+    //        }
+    //        if !skip {
+    //            if let Some(Piece {
+    //                kind: PieceKind::Rook,
+    //                colour,
+    //            }) = self[to].get_piece()
+    //            {
+    //                // Check if capturing rook if so update castle rights
+    //                match colour {
+    //                    Colour::Black => {
+    //                        if to == BoardPos::A8 {
+    //                            self.disable_castle_rights(colour, CastleType::Long);
+    //                        } else if to == BoardPos::H8 {
+    //                            self.disable_castle_rights(colour, CastleType::Short);
+    //                        }
+    //                    }
+
+    //                    Colour::White => {
+    //                        if to == BoardPos::A1 {
+    //                            self.disable_castle_rights(colour, CastleType::Long);
+    //                        } else if to == BoardPos::H1 {
+    //                            self.disable_castle_rights(colour, CastleType::Short);
+    //                        }
+    //                    }
+    //                }
+    //            }
+    //            self.move_piece(from, to);
+    //            //self[to] = Square(Some(piece));
+    //            //self[from] = sq!();
+    //            //self.piece_bitboards.move_bit(self.get_turn(), from, to);
+    //        }
+    //    } else {
+    //        panic!("Legal move on non existant square");
+    //    }
+    //    let duration = start.elapsed();
+    //    eprintln!("time to move special move pieces: {duration:?}");
+    //    let mut game_state: GameState = GameState::Ongoing;
+    //    //eprintln!("board::make_legal_move updating in check");
+    //    //eprintln!(
+    //    //    "king positions: {:?}; other colour: {:?}",
+    //    //    self.king_pos,
+    //    //    self.get_turn().other_colour()
+    //    //);
+    //    //
+    //    let start = Instant::now();
+    //    self.in_check = !self
+    //        .attacking_squares(self.king_pos.get(self.get_turn().other_colour()))
+    //        .is_empty();
+    //    let duration = start.elapsed();
+    //    eprintln!("time to calc in_check: {duration:?}");
+    //    //eprintln!("In check calculated to be: {:?}", self.in_check);
+
+    //    self.next_turn();
+    //    self.last_move = Some(mv);
+    //    let start = Instant::now();
+    //    self.update_en_passant(mv);
+    //    let duration = start.elapsed();
+    //    eprintln!("time to update en passant: {duration:?}");
+
+    //    let start = Instant::now();
+    //    // Testing for invalid bitboards, TODO remove
+    //    for (pos, square) in self.squares.iter().enumerate() {
+    //        if let Some(piece) = square.get_piece() {
+    //            if !self.piece_bitboards.get(piece.colour, pos as u8) {
+    //                panic!("Invalid bitboard detected, last_move: {:?}, pos of mismatch{pos:?}, expected piece{piece:?} got false instead", self.last_move);
+    //            }
+    //        } else if self.piece_bitboards.get(Colour::Black, pos as u8)
+    //            || self.piece_bitboards.get(Colour::White, pos as u8)
+    //        {
+    //            panic!("Invalid bitboard detected, last_move: {:?}, pos of mismatch{pos:?}, expected false got true instead", self.last_move);
+    //        }
+    //    }
+    //    let duration = start.elapsed();
+    //    eprintln!("time to calc invalid bitboard {duration:?}");
+
+    //    if self.half_move_clock >= 50 {
+    //        game_state = GameState::Draw(DrawReason::FiftyMoveRule);
+    //    }
+    //    let new_position = PastPosition {
+    //        bitboards: self.piece_bitboards,
+    //        castle_right: self.castle_rights,
+    //        last_move: self.last_move,
+    //    };
+
+    //    let start = Instant::now();
+    //    self.past_position_hash_map
+    //        .entry(new_position)
+    //        .and_modify(|counter| {
+    //            *counter += 1;
+    //            if *counter >= 3 {
+    //                game_state = GameState::Draw(DrawReason::ThreeFoldRepetition);
+    //            }
+    //        })
+    //        .or_insert(1);
+    //    let duration = start.elapsed();
+    //    eprintln!("time to calc three fold repetition: {duration:?}");
+    //    //eprintln!("checking if checkmate");
+
+    //    let start = Instant::now();
+    //    if self.is_checkmate(self.get_turn()) {
+    //        game_state = GameState::CheckMate {
+    //            winner: self.get_turn().other_colour(),
+    //        };
+    //    }
+    //    let duration = start.elapsed();
+    //    eprintln!("time to check for checkmate: {duration:?}");
+
+    //    //eprintln!("checking if stalemate");
+
+    //    let start = Instant::now();
+    //    if self.is_stalemate(self.get_turn()) {
+    //        game_state = GameState::Draw(DrawReason::Stalemate);
+    //    }
+    //    let duration = start.elapsed();
+    //    eprintln!("time to check for stalemate: {duration:?}");
+
+    //    //eprintln!("checking if InsufficientMaterial");
+    //    let start = Instant::now();
+    //    if self.is_insuffient_material() {
+    //        game_state = GameState::Draw(DrawReason::InsufficientMaterial);
+    //    }
+
+    //    let duration = start.elapsed();
+    //    eprintln!("time to check for insufficient material: {duration:?}");
+    //    //eprintln!("END OF MAKE_LEGAL_MOVE");
+
+    //    (self, game_state)
+    //}
+
+    pub fn make_legal_move_non_consuming(&mut self, mv: LegalMove) -> GameState {
         //eprintln!(
         //   "making legal move, board::make_legal_move, move: {mv:?}, colour moving:{:?}",
         //  self.get_turn()
         //);
+        //eprintln!("Zobrist hash before: {:?}", self.get_zobrist_hash());
         let from = mv.0.from;
         let to = mv.0.to;
         let mut skip = false;
         if let Square(Some(piece)) = self[from] {
             use Colour::*;
             use PieceKind::*;
-            if self[to].get_piece().is_none() {
-                // Reversible move
-                self.fifty_move_rule_counter += 1;
-            } else {
+            if let Some(piece) = self[to].get_piece() {
                 // Non reversible move, reset 50 move counter
-                self.fifty_move_rule_counter = 0;
+                self.half_move_clock = 0;
+                self.captured_piece = Some(piece);
+            } else {
+                // Reversible move
+                self.half_move_clock += 1;
+                self.captured_piece = None;
             }
+            self.half_move_clock_stack.push(self.half_move_clock);
             match piece {
                 Piece {
                     kind: King,
@@ -1239,8 +1557,7 @@ impl Board {
                             false,
                         );
                         // Reset fifty move rule counter as en passant captures
-                        // but target square is empty
-                        self.fifty_move_rule_counter = 0;
+                        self.half_move_clock = 0;
                     } else if (to.get_row(), colour) == (7, White)
                         || (to.get_row(), colour) == (0, Black)
                     {
@@ -1317,9 +1634,10 @@ impl Board {
                         }
                     }
                 }
-                self[to] = Square(Some(piece));
-                self[from] = sq!();
-                self.piece_bitboards.move_bit(self.get_turn(), from, to);
+                self.move_piece(from, to);
+                //self[to] = Square(Some(piece));
+                //self[from] = sq!();
+                //self.piece_bitboards.move_bit(self.get_turn(), from, to);
             }
         } else {
             panic!("Legal move on non existant square");
@@ -1336,20 +1654,22 @@ impl Board {
             .is_empty();
         //eprintln!("In check calculated to be: {:?}", self.in_check);
         self.next_turn();
-        self.last_move = Some(mv);
+        self.update_en_passant(mv);
+
         // Testing for invalid bitboards, TODO remove
         for (pos, square) in self.squares.iter().enumerate() {
             if let Some(piece) = square.get_piece() {
                 if !self.piece_bitboards.get(piece.colour, pos as u8) {
-                    panic!("Invalid bitboard detected, last_move: {:?}, pos of mismatch{pos:?}, expected piece{piece:?} got false instead", self.last_move);
+                    panic!("Invalid bitboard detected, last_move: {:?}, pos of mismatch{pos:?}, expected piece{piece:?} got false instead", mv);
                 }
             } else if self.piece_bitboards.get(Colour::Black, pos as u8)
                 || self.piece_bitboards.get(Colour::White, pos as u8)
             {
-                panic!("Invalid bitboard detected, last_move: {:?}, pos of mismatch{pos:?}, expected false got true instead", self.last_move);
+                panic!("Invalid bitboard detected, last_move: {:?}, pos of mismatch{pos:?}, expected false got true instead", mv);
             }
         }
-        if self.fifty_move_rule_counter >= 50 {
+
+        if self.half_move_clock >= 50 {
             game_state = GameState::Draw(DrawReason::FiftyMoveRule);
         }
         let new_position = PastPosition {
@@ -1383,7 +1703,240 @@ impl Board {
             game_state = GameState::Draw(DrawReason::InsufficientMaterial);
         }
         //eprintln!("END OF MAKE_LEGAL_MOVE");
-        (self, game_state)
+
+        game_state
+    }
+
+    pub fn unmake_legal_move_non_consuming(&mut self, mv: LegalMove) -> GameState {
+        //eprintln!(
+        //   "making legal move, board::make_legal_move, move: {mv:?}, colour moving:{:?}",
+        //  self.get_turn()
+        //);
+        //eprintln!("Zobrist hash before: {:?}", self.get_zobrist_hash());
+        let from = mv.0.from;
+        let to = mv.0.to;
+        let mut skip = false;
+        if let Square(Some(piece)) = self[from] {
+            use Colour::*;
+            use PieceKind::*;
+            if let Some(piece) = self[to].get_piece() {
+                // Non reversible move, reset 50 move counter
+                self.half_move_clock = 0;
+                self.captured_piece = Some(piece);
+            } else {
+                // Reversible move
+                self.half_move_clock += 1;
+                self.captured_piece = None;
+            }
+            match piece {
+                Piece {
+                    kind: King,
+                    colour: White,
+                } => {
+                    // Check for short castle white
+                    if to == BoardPos::G1 && from == BoardPos::E1 {
+                        // Move rook
+                        self.move_piece(BoardPos::H1, BoardPos::F1);
+                    } else if to.0 == 2 && from.0 == 4 {
+                        // long castle white
+                        // Move rook
+                        self.move_piece(BoardPos::A1, BoardPos::D1);
+                    }
+                    self.king_pos.set(to, self.get_turn());
+                    // King moved, lose both side castle rights
+                    self.disable_castle_rights(self.get_turn(), CastleType::Long);
+                    self.disable_castle_rights(self.get_turn(), CastleType::Short);
+                }
+                Piece {
+                    kind: King,
+                    colour: Black,
+                } => {
+                    // Check for short castle black
+                    if to == BoardPos::G8 && from == BoardPos::E8 {
+                        // Move rook
+                        self.move_piece(BoardPos::H8, BoardPos::F8);
+                    } else if to == BoardPos::C8 && from == BoardPos::E8 {
+                        // long castle black
+                        // Move rook
+                        self.move_piece(BoardPos::A8, BoardPos::D8);
+                    }
+                    self.king_pos.set(to, self.get_turn());
+                    // King moved, lose both side castle rights
+                    self.disable_castle_rights(self.get_turn(), CastleType::Long);
+                    self.disable_castle_rights(self.get_turn(), CastleType::Short);
+                }
+                Piece { kind: Pawn, colour } => {
+                    let from_file = from.get_column();
+                    let to_file = to.get_column();
+                    // En passant: diagonal move but target square is empty
+                    if (to_file != from_file) && self[to].0.is_none() {
+                        //eprintln!("Identified en passant move");
+                        let captured_pawn_pos = match colour {
+                            Black => to.0 + 8,
+                            White => to.0 - 8,
+                        };
+                        self.zobrist.zobrist_hash ^= self.zobrist.table[captured_pawn_pos as usize]
+                            [Zobrist::piece_to_idx(
+                                self[BoardPos(captured_pawn_pos)]
+                                    .get_piece()
+                                    .expect("Should be a pawn since en passant"),
+                            )];
+                        self[BoardPos(captured_pawn_pos)] = sq!();
+                        self.piece_bitboards.set(
+                            self.get_turn().other_colour(),
+                            captured_pawn_pos,
+                            false,
+                        );
+                        // Reset fifty move rule counter as en passant captures
+                        self.half_move_clock = 0;
+                    } else if (to.get_row(), colour) == (7, White)
+                        || (to.get_row(), colour) == (0, Black)
+                    {
+                        let kind =
+                            mv.0.promotion_type
+                                .expect("No promotion_type given for move");
+
+                        let piece_moved =
+                            self[from].get_piece().expect("Should exist for legal move");
+                        // Xor piece zobrist of starting square
+                        self.zobrist.zobrist_hash ^= self.zobrist.table[usize::from(from)]
+                            [Zobrist::piece_to_idx(piece_moved)];
+                        // Check if capturing, if so remove zobrist of caputured piece
+                        if let Some(piece) = self[to].get_piece() {
+                            self.zobrist.zobrist_hash ^=
+                                self.zobrist.table[usize::from(to)][Zobrist::piece_to_idx(piece)]
+                        }
+                        // Xor promoted piece zobrist of target square
+                        self.zobrist.zobrist_hash ^= self.zobrist.table[usize::from(to)]
+                            [Zobrist::piece_to_idx(Piece { kind, colour })];
+
+                        self[to] = Square(Some(Piece { kind, colour }));
+                        self[from] = sq!();
+                        self.piece_bitboards.move_bit(self.get_turn(), from, to);
+                        skip = true;
+                    }
+                }
+                Piece {
+                    kind: PieceKind::Rook,
+                    colour,
+                } => {
+                    // check if moving from a1/8 or h1/8 squares if so remove appropriate castling
+                    // rights
+                    let a_rook_move_from_starting_square = match colour {
+                        Colour::Black => from == BoardPos::A8,
+                        Colour::White => from == BoardPos::A1,
+                    };
+                    let h_rook_move_from_starting_square = match colour {
+                        Colour::Black => from == BoardPos::H8,
+                        Colour::White => from == BoardPos::H1,
+                    };
+                    if a_rook_move_from_starting_square {
+                        self.disable_castle_rights(colour, CastleType::Long);
+                    }
+
+                    if h_rook_move_from_starting_square {
+                        self.disable_castle_rights(colour, CastleType::Short);
+                    }
+                }
+                _ => {}
+            }
+            if !skip {
+                if let Some(Piece {
+                    kind: PieceKind::Rook,
+                    colour,
+                }) = self[to].get_piece()
+                {
+                    // Check if capturing rook if so update castle rights
+                    match colour {
+                        Colour::Black => {
+                            if to == BoardPos::A8 {
+                                self.disable_castle_rights(colour, CastleType::Long);
+                            } else if to == BoardPos::H8 {
+                                self.disable_castle_rights(colour, CastleType::Short);
+                            }
+                        }
+
+                        Colour::White => {
+                            if to == BoardPos::A1 {
+                                self.disable_castle_rights(colour, CastleType::Long);
+                            } else if to == BoardPos::H1 {
+                                self.disable_castle_rights(colour, CastleType::Short);
+                            }
+                        }
+                    }
+                }
+                self.move_piece(from, to);
+                //self[to] = Square(Some(piece));
+                //self[from] = sq!();
+                //self.piece_bitboards.move_bit(self.get_turn(), from, to);
+            }
+        } else {
+            panic!("Legal move on non existant square");
+        }
+        let mut game_state: GameState = GameState::Ongoing;
+        //eprintln!("board::make_legal_move updating in check");
+        //eprintln!(
+        //    "king positions: {:?}; other colour: {:?}",
+        //    self.king_pos,
+        //    self.get_turn().other_colour()
+        //);
+        self.in_check = !self
+            .attacking_squares(self.king_pos.get(self.get_turn().other_colour()))
+            .is_empty();
+        //eprintln!("In check calculated to be: {:?}", self.in_check);
+        self.next_turn();
+        self.last_move = Some(mv);
+        self.update_en_passant(mv);
+
+        // Testing for invalid bitboards, TODO remove
+        for (pos, square) in self.squares.iter().enumerate() {
+            if let Some(piece) = square.get_piece() {
+                if !self.piece_bitboards.get(piece.colour, pos as u8) {
+                    panic!("Invalid bitboard detected, last_move: {:?}, pos of mismatch{pos:?}, expected piece{piece:?} got false instead", self.last_move);
+                }
+            } else if self.piece_bitboards.get(Colour::Black, pos as u8)
+                || self.piece_bitboards.get(Colour::White, pos as u8)
+            {
+                panic!("Invalid bitboard detected, last_move: {:?}, pos of mismatch{pos:?}, expected false got true instead", self.last_move);
+            }
+        }
+
+        if self.half_move_clock >= 50 {
+            game_state = GameState::Draw(DrawReason::FiftyMoveRule);
+        }
+        let new_position = PastPosition {
+            bitboards: self.piece_bitboards,
+            castle_right: self.castle_rights,
+            last_move: self.last_move,
+        };
+        self.past_position_hash_map
+            .entry(new_position)
+            .and_modify(|counter| {
+                *counter += 1;
+                if *counter >= 3 {
+                    game_state = GameState::Draw(DrawReason::ThreeFoldRepetition);
+                }
+            })
+            .or_insert(1);
+        //eprintln!("checking if checkmate");
+        if self.is_checkmate(self.get_turn()) {
+            game_state = GameState::CheckMate {
+                winner: self.get_turn().other_colour(),
+            };
+        }
+
+        //eprintln!("checking if stalemate");
+        if self.is_stalemate(self.get_turn()) {
+            game_state = GameState::Draw(DrawReason::Stalemate);
+        }
+
+        //eprintln!("checking if InsufficientMaterial");
+        if self.is_insuffient_material() {
+            game_state = GameState::Draw(DrawReason::InsufficientMaterial);
+        }
+        //eprintln!("END OF MAKE_LEGAL_MOVE");
+
+        game_state
     }
 
     fn test_make_legal_move(mut self, mv: Move) -> Self {
@@ -1396,10 +1949,10 @@ impl Board {
             use PieceKind::*;
             if self[to].get_piece().is_none() {
                 // Reversible move
-                self.fifty_move_rule_counter += 1;
+                self.half_move_clock += 1;
             } else {
                 // Non reversible move, reset 50 move counter
-                self.fifty_move_rule_counter = 0;
+                self.half_move_clock = 0;
             }
             match piece {
                 Piece {
@@ -1472,7 +2025,7 @@ impl Board {
                         );
                         // Reset fifty move rule counter as en passant captures
                         // but target square is empty
-                        self.fifty_move_rule_counter = 0;
+                        self.half_move_clock = 0;
                     } else if (to.get_row(), colour) == (7, White)
                         || (to.get_row(), colour) == (0, Black)
                     {
@@ -1677,14 +2230,12 @@ impl Board {
                     }
                 }
                 pawn_search_movable_squares(&vert_movement, diagonal_movements, &mut vec);
-                //eprintln!("can pawn en passant: {:?}", self.can_en_passant(idx));
                 if self.can_en_passant(idx) {
-                    let last_move_column = self
-                        .last_move
-                        .expect("should have last move if can en passant")
-                        .to
-                        .get_column();
-                    if idx.get_column() > last_move_column {
+                    if idx.get_column()
+                        > self
+                            .en_passant_column
+                            .expect("Should exist since can en passant")
+                    {
                         match piece_colour {
                             Colour::Black => vec.push(
                                 idx.try_move_diag_south_west()
@@ -2148,5 +2699,23 @@ mod tests {
         ));
         assert!(!board.piece_bitboards.get(Colour::White, 8));
         assert!(board.piece_bitboards.get(Colour::White, 16));
+    }
+    #[test]
+    fn test_zobrist_hash_starting_board() {
+        let board = Board::create_standard();
+        assert_eq!(
+            board.get_zobrist_hash(),
+            board.zobrist.recompute_hash_from_board(&board)
+        );
+    }
+    #[test]
+    fn test_zobrist_hash_simple() {
+        let mut board = Board::create_standard();
+        (board, _) =
+            board.make_legal_move(LegalMove::new_unchecked(BoardPos(8), BoardPos(24), None));
+        assert_eq!(
+            board.get_zobrist_hash(),
+            board.zobrist.recompute_hash_from_board(&board)
+        );
     }
 }

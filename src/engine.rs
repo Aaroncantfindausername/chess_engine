@@ -2,9 +2,13 @@ use std::{
     collections::HashMap,
     iter::Sum,
     ops::{Add, Neg, Sub},
+    time::{Duration, Instant},
 };
 
+use bevy::ecs::system::In;
+
 use crate::chess_board::*;
+type ZobristHash = u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Score(isize);
@@ -47,12 +51,13 @@ enum TTNodeType {
     Exact,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TranspositionInfo {
     depth: usize,
     score: Score,
     node_type: TTNodeType,
     best_move: Option<LegalMove>,
+    signature: ZobristHash,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +66,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             transposition_table: HashMap::with_capacity(1 << 22), // ~ 4 million entries
         }
@@ -100,8 +105,24 @@ impl Engine {
             - get_material_and_positional_score(board.get_turn().other_colour())
     }
 
-    fn move_ordering(board: &Board, moves: Vec<LegalMove>) -> Vec<LegalMove> {
-        todo!();
+    fn move_ordering(&self, board: &Board, mut moves: Vec<LegalMove>) -> Vec<LegalMove> {
+        let start = Instant::now();
+        if let Some(tt_entry) = self.get_tt_entry(board.get_zobrist_hash()) {
+            if tt_entry.signature == board.get_zobrist_hash() {
+                // Not index collision
+                if let Some(best_move) = tt_entry.best_move {
+                    let best_move_idx = moves.iter().position(|mv| *mv == best_move).expect(
+                        "Best move from transposition table should be in the legal moves vector",
+                    );
+                    moves.swap(0, best_move_idx);
+                }
+            } else {
+                eprintln!("Idex collions hash detecEd");
+            }
+        }
+        let duration = start.elapsed();
+        eprintln!("Move ordering took {duration:?}");
+        moves
     }
 
     fn quiescence_search(
@@ -162,62 +183,128 @@ impl Engine {
     }
 
     pub fn alpha_beta_negamax_search(
+        &mut self,
         board: &Board,
         depth_left: usize,
         mut alpha: Score,
         beta: Score,
-    ) -> (Score, Vec<LegalMove>, usize) {
-        // Alpha beta pruning negated minimax search
-        let mut searched_positions: usize = 0;
+    ) -> (Score, Option<LegalMove>, usize) {
+        // Alpha beta pruning negated minimax search with transposition table
+        let mut searched_positions: usize = 1;
+        if let Some(tt_entry) = self.get_tt_entry(board.get_zobrist_hash()) {
+            let cut_off_condition = match tt_entry.node_type {
+                TTNodeType::Exact => true,
+                TTNodeType::Lower => tt_entry.score >= beta,
+                TTNodeType::Upper => tt_entry.score < alpha,
+            };
+            if tt_entry.signature == board.get_zobrist_hash()
+                && tt_entry.depth >= depth_left
+                && cut_off_condition
+            {
+                // Transpositon table cut off
+                return (tt_entry.score, tt_entry.best_move, 0);
+            };
+        }
         if depth_left == 0 {
-            return (Engine::evaluate(board), Vec::new(), 1);
+            let start = Instant::now();
+            let evaluation = Engine::evaluate(board);
+            let duration = start.elapsed();
+            eprintln!("time to evaluate: {duration:?}");
+            self.insert_tt_entry(
+                board.get_zobrist_hash(),
+                TranspositionInfo {
+                    depth: depth_left,
+                    score: evaluation,
+                    node_type: TTNodeType::Exact,
+                    best_move: None,
+                    signature: board.get_zobrist_hash(),
+                },
+            );
+            return (evaluation, None, 1);
             // return Engine::quiescence_search(board, alpha, beta);
         }
         let mut best_value = Score(isize::MIN);
-        let mut pvs: Vec<LegalMove> = Vec::new();
-        for mv in board.get_all_legal_moves() {
+        let mut best_move = None;
+        let mut pvs: Option<LegalMove> = None;
+        let mut node_type = TTNodeType::Upper;
+        for mv in self.move_ordering(board, board.get_all_legal_moves()) {
+            let start = Instant::now();
+            let cloned_board = board.clone();
+            let duration = start.elapsed();
+            eprintln!("time to clone board: {duration:?}");
+            let start = Instant::now();
             let (new_board, game_state) = board.clone().make_legal_move(mv);
+            let duration = start.elapsed();
+            eprintln!("time to make legal move: {duration:?}");
             let mut score: Score;
-            let mut deeper_pvs = Vec::new();
             match game_state {
                 GameState::Draw(_) => {
                     score = Score(0);
-                    searched_positions += 1;
                 }
                 GameState::CheckMate { winner } => {
                     score = if winner == new_board.get_turn() {
-                        Score(isize::MIN + 1)
+                        Score(isize::MIN + 2)
                     } else {
-                        Score(isize::MAX)
+                        Score(isize::MAX - 1)
                     };
-                    searched_positions += 1;
                 }
                 GameState::Ongoing => {
                     let add_searched;
-                    (score, deeper_pvs, add_searched) = Engine::alpha_beta_negamax_search(
-                        &new_board,
-                        depth_left - 1,
-                        -beta,
-                        -alpha,
-                    );
+                    (score, _, add_searched) =
+                        self.alpha_beta_negamax_search(&new_board, depth_left - 1, -beta, -alpha);
                     score = -score; // Negate score
-                    searched_positions += add_searched + 1;
+                    searched_positions += add_searched;
                 }
             }
             if score > best_value {
                 best_value = score;
-                pvs.clear();
-                pvs.push(mv);
-                pvs.extend(deeper_pvs);
+                best_move = Some(mv);
+                pvs = Some(mv);
                 if score > alpha {
                     alpha = best_value;
+                    node_type = TTNodeType::Exact;
                 }
             }
             if score >= beta {
                 break; // fail soft beta cut off
             }
         }
+        self.insert_tt_entry(
+            board.get_zobrist_hash(),
+            TranspositionInfo {
+                depth: depth_left,
+                score: best_value,
+                node_type,
+                best_move,
+                signature: board.get_zobrist_hash(),
+            },
+        );
         (best_value, pvs, searched_positions)
+    }
+
+    pub fn iterative_deepening_search(
+        &mut self,
+        board: &Board,
+        depth: usize,
+    ) -> (Score, Option<LegalMove>, usize) {
+        let mut moves_searched: usize = 1;
+        let mut score = Score(0);
+        let mut best_move = None;
+        for search_depth in 1..=depth {
+            let (sc, mv, add_moves_searched) = self.alpha_beta_negamax_search(
+                board,
+                search_depth,
+                Score(isize::MIN + 1),
+                Score(isize::MAX),
+            );
+            best_move = mv;
+            score = sc;
+            moves_searched += add_moves_searched;
+            if score.0.abs() > 10000 {
+                break;
+            }
+        }
+        (score, best_move, moves_searched)
     }
 }
 
@@ -238,11 +325,5 @@ mod tests {
             BoardPos::new(16),
             None,
         ));
-        let (a, b, c) =
-            Engine::alpha_beta_negamax_search(&board, 4, Score(isize::MIN + 1), Score(isize::MAX));
-        (board, _) = board.make_legal_move(*b.first().unwrap());
-        let eval = Engine::evaluate(&board);
-        eprintln!("eval after engine moved: {eval:?}");
-        panic!("end");
     }
 }

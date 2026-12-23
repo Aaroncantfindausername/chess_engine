@@ -151,10 +151,10 @@ impl DragPiece {
 }
 
 #[derive(Debug, Resource, Default)]
-pub struct EngineSearchHandle(Option<Task<Vec<LegalMove>>>);
+pub struct EngineSearchHandle(Option<Task<Option<LegalMove>>>);
 
 impl Deref for EngineSearchHandle {
-    type Target = Option<Task<Vec<LegalMove>>>;
+    type Target = Option<Task<Option<LegalMove>>>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -274,11 +274,11 @@ pub fn square_press_system(
                 .is_some_and(|piece| piece.get_colour() == turn)
             {
                 // Pressed piece
-                eprintln!("Pressed on movable piece with index: {idx:?}");
-                eprintln!(
-                    "Movablesquares added: {:?}",
-                    board.legal_movable_squares(idx)
-                );
+                //eprintln!("Pressed on movable piece with index: {idx:?}");
+                //eprintln!(
+                //    "Movablesquares added: {:?}",
+                //    board.legal_movable_squares(idx)
+                //);
                 // Display legal moves
                 movable_sqs.set(Some(board.legal_movable_squares(idx)));
                 writer.write(PiecePress);
@@ -298,7 +298,7 @@ pub fn square_press_system(
             == idx
         {
             is_drag.set(Some(idx));
-            eprintln!("Started dragging {piece:?} with idx {idx:?}");
+            //eprintln!("Started dragging {piece:?} with idx {idx:?}");
         }
     }
 }
@@ -310,10 +310,10 @@ fn cords_to_index(pos: Vec3) -> Option<BoardPos> {
         let column = ((pos.x + BOARD_SIZE / 2.0) / SQUARE_SIZE).floor();
         let row = ((pos.y + BOARD_SIZE / 2.0) / SQUARE_SIZE).floor();
         let pos = Some(BoardPos::new((row * 8.0 + column) as u8));
-        eprintln!("cords to index returning press INSIDE of board: {pos:?}");
+        //eprintln!("cords to index returning press INSIDE of board: {pos:?}");
         pos
     } else {
-        eprintln!("cords to index returning press OUTSIDE of board, coords: {pos}");
+        //eprintln!("cords to index returning press OUTSIDE of board, coords: {pos}");
         None
     }
 }
@@ -335,10 +335,10 @@ pub fn gui_make_legal_move(
     commands: &mut Commands,
     asset_server: Res<AssetServer>,
 ) {
-    eprintln!("gui making legal move {mv:?}");
+    //eprintln!("gui making legal move {mv:?}");
     // If move is castle
     if let Some(castle_type) = board.move_castle_type(&mv) {
-        eprintln!("gui_make_legal_move; castle move detected");
+        //eprintln!("gui_make_legal_move; castle move detected");
         let offset: BoardPos = match board.get_turn() {
             Colour::Black => BoardPos::new(56),
             Colour::White => BoardPos::new(0),
@@ -375,7 +375,7 @@ pub fn gui_make_legal_move(
         )
     } else if let Some(en_passant_direction) = board.move_en_passant_type(&mv) {
         // En passant move
-        eprintln!("Gui has identified en_passant move");
+        //eprintln!("Gui has identified en_passant move");
         let pawn_to_remove_pos: BoardPos = match en_passant_direction {
             EnPassantDirection::Left => mv
                 .from()
@@ -397,7 +397,7 @@ pub fn gui_make_legal_move(
             })
             .next()
             .expect("Pawn to remove should exist if legal en passant move");
-        eprintln!("despawning entity {entity_to_remove:?}");
+        //eprintln!("despawning entity {entity_to_remove:?}");
         commands.entity(entity_to_remove).despawn();
     } else if board[mv.to()].get_piece().is_some() {
         eprintln!("capturing piece: {:?}", board[mv.to()].get_piece());
@@ -417,7 +417,7 @@ pub fn gui_make_legal_move(
         commands.entity(captured_piece_entity).despawn();
     }
     if board.is_promotion_move(&mv) {
-        eprintln!("identified promotion move");
+        //eprintln!("identified promotion move");
         // promotion move
         let (mut piece_comp, mut sprite) = piece_query
             .iter_mut()
@@ -437,7 +437,7 @@ pub fn gui_make_legal_move(
             piece_comp.get_colour(),
         );
         // Change piece sprite
-        eprintln!("Updated piece component{:?}", *piece_comp);
+        //eprintln!("Updated piece component{:?}", *piece_comp);
         let path = piece_comp.to_string() + ".png";
         *sprite = Sprite::from_image(asset_server.load(path));
     }
@@ -493,7 +493,7 @@ pub fn square_drag_system(
         // If dragging
         if !buttons.pressed(MouseButton::Left) {
             is_drag.set(None);
-            eprintln!("Released from drag");
+            //eprintln!("Released from drag");
             released = true;
             // Stop displaying squares to move
             writer.write(PieceRelease);
@@ -511,7 +511,7 @@ pub fn square_drag_system(
         let piece_idx_component =
             piece_idx_component.expect("Should be dragging existing piece on the board");
         if released {
-            eprintln!("Released drag");
+            //eprintln!("Released drag");
             let target_index = cords_to_index(cursor_cords.get());
             if let Some(target_pos) = target_index {
                 if movable_sqs
@@ -645,10 +645,10 @@ pub fn movable_squares_system(
         for (mut transform, idx) in highlight_query.iter_mut() {
             if sqs.contains(idx) {
                 if transform.deref().translation.z == -1.0 {
-                    eprintln!("toggle_highlight_squares: making square {idx:?} visible");
+                    //eprintln!("toggle_highlight_squares: making square {idx:?} visible");
                     transform.deref_mut().translation.z = 2.0;
                 } else if transform.deref().translation.z == 2.0 {
-                    eprintln!("toggle_highlight_squares: making square {idx:?} hidden");
+                    //eprintln!("toggle_highlight_squares: making square {idx:?} hidden");
                     transform.deref_mut().translation.z = -1.0;
                 } else {
                     panic!("HighlightSquare transform something other than -1 or 2.0")
@@ -657,7 +657,7 @@ pub fn movable_squares_system(
         }
     };
     if !press_reader.is_empty() {
-        eprintln!("received press event");
+        //eprintln!("received press event");
         if press_reader.len() > 1 {
             panic!("More than one event in press_reader");
         }
@@ -672,10 +672,10 @@ pub fn movable_squares_system(
         press_reader.clear();
     }
     if !release_reader.is_empty() {
-        eprintln!(
-            "received release event, number of release events {:?}",
-            release_reader.len()
-        );
+        //eprintln!(
+        //    "received release event, number of release events {:?}",
+        //    release_reader.len()
+        //);
         toggle_highlight_squares(
             &movable_sqs
                 .0
@@ -720,11 +720,11 @@ pub fn promotion_move_system(
             .map(|(vec, piece_kind)| (distance_from_pos(vec, &cursor_cords.get()), *piece_kind))
             .collect();
             distances.sort_by(|(distance1, _), (distance2, _)| distance1.cmp(distance2));
-            eprintln!("distances: {distances:?}");
+            //eprintln!("distances: {distances:?}");
             let (shortest_distance, closest_piece_kind) =
                 distances.first().expect("Should have 4 elements");
             let promotion_type: PieceKind = if *shortest_distance > 100 {
-                eprintln!("Shortest distance too far, auto queening");
+                //eprintln!("Shortest distance too far, auto queening");
                 PieceKind::Queen
             } else {
                 *closest_piece_kind
@@ -771,14 +771,10 @@ pub fn engine_search_move_system(
     let task_pool = AsyncComputeTaskPool::get();
     let cloned_board = board.clone();
     let task = task_pool.spawn(async move {
-        let (_, moves, searched_positions) = Engine::alpha_beta_negamax_search(
-            &cloned_board,
-            4,
-            Score::new(isize::MIN + 1),
-            Score::new(isize::MAX),
-        );
-        eprintln!("Engine finished searching {searched_positions} moves");
-        moves
+        let mut engine = Engine::new();
+        let (score, mv, searched_positions) = engine.iterative_deepening_search(&cloned_board, 3);
+        eprintln!("Engine found move after {searched_positions:?} positions searched");
+        mv
     });
     eprintln!("engine_search_move_system has spawned a task");
     *search_handle = EngineSearchHandle(Some(task));
@@ -811,25 +807,24 @@ pub fn engine_make_move_system(
         .as_mut()
         .as_mut()
         .expect("Should've returned if none");
-    if let Some(moves) = block_on(future::poll_once(task)) {
+    if let Some(mv) = block_on(future::poll_once(task)) {
         eprintln!("async search completed");
+        let best_move = mv.expect("Should be able to find move");
         let game_state;
-        let first_move = *moves.first().expect("Should be able to find move");
-        eprintln!("Found move {first_move:?}");
         gui_make_legal_move(
             &board,
             piece_query,
-            first_move,
+            best_move,
             board_sq_pos.deref(),
             &mut commands,
             asset_server,
         );
-        (*board, game_state) = board.clone().make_legal_move(first_move);
+        (*board, game_state) = board.clone().make_legal_move(best_move);
         eprintln!("Engine has made move");
         if game_state != GameState::Ongoing {
+            sleep(Duration::from_secs(2));
             todo!("game over: {game_state:?}");
         }
         *search_handle = EngineSearchHandle(None);
-        eprintln!("Evaluation score for engine{:?}", -Engine::evaluate(&board))
     }
 }
